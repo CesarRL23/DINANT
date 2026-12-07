@@ -21,6 +21,11 @@ export default function Probador({ producto, onCerrar }) {
   const [detectado, setDetectado] = useState(true);
   const [escala, setEscala] = useState(1);
   const [altura, setAltura] = useState(0);
+  const [camara, setCamara] = useState("user"); // user = frontal | environment = trasera
+  const [hayVariasCamaras, setHayVariasCamaras] = useState(false);
+  const [foto, setFoto] = useState(null); // { url, blob }
+  const [zoom, setZoom] = useState(null); // punto ampliado de la foto { x, y } en %
+  const [destello, setDestello] = useState(false);
 
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
@@ -31,6 +36,7 @@ export default function Probador({ producto, onCerrar }) {
   const suavizadoRef = useRef(null);
   const detectadoRef = useRef(true);
   const intentoRef = useRef(0);
+  const camaraRef = useRef("user");
   const ajustesRef = useRef({ escala, altura });
   ajustesRef.current = { escala, altura };
 
@@ -88,17 +94,19 @@ export default function Probador({ producto, onCerrar }) {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Este navegador no permite usar la cámara. Prueba con Chrome, Safari o Edge actualizados.");
       }
-      const img = new Image();
-      // Algunas joyas usan una imagen especial para la cámara (ej. la piedra del anillo)
-      img.src = producto.prueba.imagen ?? producto.imagen;
-      imagenRef.current = img;
+      if (!imagenRef.current) {
+        const img = new Image();
+        // Algunas joyas usan una imagen especial para la cámara (ej. la piedra del anillo)
+        img.src = producto.prueba.imagen ?? producto.imagen;
+        imagenRef.current = img;
+      }
 
-      const camara = navigator.mediaDevices.getUserMedia({
-        video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+      const camaraPedida = navigator.mediaDevices.getUserMedia({
+        video: { facingMode: camaraRef.current, width: { ideal: 1920 }, height: { ideal: 1080 } },
         audio: false,
       });
-      camara.then((s) => (stream = s)).catch(() => {});
-      const [, detector] = await Promise.all([camara, detectorRef.current ?? crearDetector(usaMano)]);
+      camaraPedida.then((s) => (stream = s)).catch(() => {});
+      const [, detector] = await Promise.all([camaraPedida, detectorRef.current ?? crearDetector(usaMano)]);
       // Si el probador se cerró (o se reintentó) mientras cargaba, se descarta este intento
       if (intento !== intentoRef.current) {
         stream.getTracks().forEach((t) => t.stop());
@@ -107,12 +115,17 @@ export default function Probador({ producto, onCerrar }) {
       }
       streamRef.current = stream;
       detectorRef.current = detector;
+      suavizadoRef.current = null;
       const video = videoRef.current;
       video.srcObject = stream;
       await video.play();
       setEstado("listo");
       cancelAnimationFrame(frameRef.current);
       frameRef.current = requestAnimationFrame(dibujar);
+
+      // Con el permiso ya dado, se puede saber si el equipo tiene más de una cámara
+      const equipos = await navigator.mediaDevices.enumerateDevices();
+      setHayVariasCamaras(equipos.filter((d) => d.kind === "videoinput").length > 1);
     } catch (e) {
       stream?.getTracks().forEach((t) => t.stop());
       if (intento !== intentoRef.current) return;
@@ -120,7 +133,67 @@ export default function Probador({ producto, onCerrar }) {
       setEstado("error");
       setError(mensajeDeError(e));
     }
-  }, [apagar, dibujar, producto.imagen, usaMano]);
+  }, [apagar, dibujar, producto.imagen, producto.prueba.imagen, usaMano]);
+
+  const girarCamara = () => {
+    const nueva = camaraRef.current === "user" ? "environment" : "user";
+    camaraRef.current = nueva;
+    setCamara(nueva);
+    apagar();
+    encender();
+  };
+
+  const tomarFoto = () => {
+    const video = videoRef.current;
+    const capa = canvasRef.current;
+    if (!video?.videoWidth) return;
+    const lienzo = document.createElement("canvas");
+    lienzo.width = video.videoWidth;
+    lienzo.height = video.videoHeight;
+    const ctx = lienzo.getContext("2d");
+    // Con la cámara frontal la foto se guarda como espejo, igual a lo que se ve en pantalla
+    if (camaraRef.current === "user") {
+      ctx.translate(lienzo.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, 0, 0);
+    ctx.drawImage(capa, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    firmar(ctx, lienzo.width, lienzo.height);
+
+    setDestello(true);
+    setTimeout(() => setDestello(false), 350);
+    lienzo.toBlob((blob) => blob && setFoto({ blob, url: URL.createObjectURL(blob) }), "image/jpeg", 0.92);
+  };
+
+  const cerrarFoto = () => {
+    setFoto(null);
+    setZoom(null);
+  };
+
+  const guardarFoto = async () => {
+    const archivo = new File([foto.blob], `DINANT-${producto.id}.jpg`, { type: "image/jpeg" });
+    if (navigator.canShare?.({ files: [archivo] })) {
+      try {
+        await navigator.share({ files: [archivo], title: `${producto.nombre} · DINANT` });
+      } catch {
+        // El cliente canceló el menú de compartir
+      }
+      return;
+    }
+    const enlace = document.createElement("a");
+    enlace.href = foto.url;
+    enlace.download = archivo.name;
+    enlace.click();
+  };
+
+  const puntoZoom = (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) / r.width) * 100, y: ((e.clientY - r.top) / r.height) * 100 };
+  };
+
+  // Libera la memoria de la foto anterior
+  useEffect(() => () => foto && URL.revokeObjectURL(foto.url), [foto]);
 
   // Se enciende al abrir; al cerrar se apaga la cámara y se libera el detector
   useEffect(() => {
@@ -139,7 +212,11 @@ export default function Probador({ producto, onCerrar }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const aviso = usaMano ? "Muestra el dorso de tu mano a la cámara" : "Mírate de frente a la cámara";
+  const aviso = usaMano
+    ? camara === "user"
+      ? "Muestra el dorso de tu mano a la cámara"
+      : "Enfoca el dorso de tu mano"
+    : "Mírate de frente a la cámara";
 
   return (
     <div className="probador" role="dialog" aria-modal="true" aria-label={`Probador virtual: ${producto.nombre}`}>
@@ -148,7 +225,7 @@ export default function Probador({ producto, onCerrar }) {
           <p className="eyebrow">Probador virtual</p>
           <p className="probador-nombre">{producto.nombre}</p>
         </div>
-        <button className="probador-cerrar" onClick={onCerrar} aria-label="Cerrar probador">
+        <button className="probador-circulo" onClick={onCerrar} aria-label="Cerrar probador">
           <svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
             <path d="M5 5l14 14M19 5L5 19" />
           </svg>
@@ -156,7 +233,7 @@ export default function Probador({ producto, onCerrar }) {
       </div>
 
       <div className="probador-escena">
-        <div className="espejo">
+        <div className={`espejo${camara === "user" ? " volteado" : ""}`}>
           <video ref={videoRef} playsInline muted />
           <canvas ref={canvasRef} />
         </div>
@@ -178,6 +255,7 @@ export default function Probador({ producto, onCerrar }) {
           </div>
         )}
         {estado === "listo" && !detectado && <div className="probador-aviso">{aviso}</div>}
+        {destello && <div className="probador-destello" />}
       </div>
 
       <div className="probador-ajustes">
@@ -190,7 +268,92 @@ export default function Probador({ producto, onCerrar }) {
           <input type="range" min="-0.25" max="0.25" step="0.005" value={altura} onChange={(e) => setAltura(+e.target.value)} />
         </label>
       </div>
+
+      <div className="probador-controles">
+        <div>
+          {hayVariasCamaras && (
+            <button
+              className="probador-circulo"
+              onClick={girarCamara}
+              disabled={estado === "cargando"}
+              aria-label={camara === "user" ? "Usar la cámara trasera" : "Usar la cámara frontal"}
+              title="Girar cámara"
+            >
+              <IconoGirar />
+            </button>
+          )}
+        </div>
+        <button className="obturador" onClick={tomarFoto} disabled={estado !== "listo"} aria-label="Tomar foto">
+          <span />
+        </button>
+        <div />
+      </div>
+
+      {foto && (
+        <div className="foto" role="dialog" aria-label="Tu foto con la joya">
+          <div className="probador-barra">
+            <div>
+              <p className="eyebrow">Tu foto</p>
+              <p className="probador-nombre">{producto.nombre}</p>
+            </div>
+            <button className="probador-circulo" onClick={cerrarFoto} aria-label="Volver a la cámara">
+              <svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+                <path d="M5 5l14 14M19 5L5 19" />
+              </svg>
+            </button>
+          </div>
+
+          <div
+            className={`foto-marco${zoom ? " ampliada" : ""}`}
+            onClick={(e) => setZoom(zoom ? null : puntoZoom(e))}
+            onPointerMove={(e) => zoom && setZoom(puntoZoom(e))}
+          >
+            <img
+              src={foto.url}
+              alt={`Foto con ${producto.nombre}`}
+              style={zoom ? { transform: "scale(2.6)", transformOrigin: `${zoom.x}% ${zoom.y}%` } : undefined}
+              draggable={false}
+            />
+          </div>
+          <p className="foto-pista">{zoom ? "Mueve el dedo para recorrer · toca para alejar" : "Toca la foto para ver el detalle"}</p>
+
+          <div className="foto-acciones">
+            <button className="boton boton-borde-claro" onClick={cerrarFoto}>
+              Tomar otra
+            </button>
+            <button className="boton boton-claro" onClick={guardarFoto}>
+              Guardar foto
+            </button>
+          </div>
+        </div>
+      )}
     </div>
+  );
+}
+
+// Firma DINANT en la esquina de la foto
+function firmar(ctx, W, H) {
+  const familia = getComputedStyle(document.documentElement).getPropertyValue("--font-serif").trim() || "serif";
+  const tam = Math.round(Math.max(W, H) * 0.028);
+  ctx.save();
+  ctx.font = `400 ${tam}px ${familia}`;
+  ctx.letterSpacing = `${Math.round(tam * 0.45)}px`;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "bottom";
+  ctx.fillStyle = "rgba(255,255,255,0.92)";
+  ctx.shadowColor = "rgba(0,0,0,0.45)";
+  ctx.shadowBlur = tam * 0.4;
+  ctx.fillText("DINANT", W - tam * 0.9, H - tam * 0.8);
+  ctx.restore();
+}
+
+function IconoGirar() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.3" aria-hidden="true">
+      <path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h2.6l1.5-2h6.8l1.5 2h2.6A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" />
+      <path d="M8.6 12.2a3.5 3.5 0 0 1 6.2-1.6M15.4 13.8a3.5 3.5 0 0 1-6.2 1.6" />
+      <path d="M15 8.6v2.2h-2.2M9 17.4v-2.2h2.2" />
+    </svg>
   );
 }
 

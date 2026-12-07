@@ -12,7 +12,7 @@ const MODELO_MANO =
 // Puntos del modelo de cara de MediaPipe (478 puntos)
 const CARA = { frente: 10, menton: 152, nariz: 1, mejillaIzq: 234, mejillaDer: 454, orejaIzq: 93, orejaDer: 323 };
 // Puntos del modelo de mano (21 puntos): base y primer nudillo del dedo anular
-const MANO = { anularBase: 13, anularNudillo: 14, munieca: 0, medioBase: 9 };
+const MANO = { anularBase: 13, anularNudillo: 14, medioBase: 9, meniqueBase: 17 };
 
 export default function Probador({ producto, onCerrar }) {
   const usaMano = producto.prueba.modo === "anillo";
@@ -89,7 +89,8 @@ export default function Probador({ producto, onCerrar }) {
         throw new Error("Este navegador no permite usar la cámara. Prueba con Chrome, Safari o Edge actualizados.");
       }
       const img = new Image();
-      img.src = producto.imagen;
+      // Algunas joyas usan una imagen especial para la cámara (ej. la piedra del anillo)
+      img.src = producto.prueba.imagen ?? producto.imagen;
       imagenRef.current = img;
 
       const camara = navigator.mediaDevices.getUserMedia({
@@ -246,7 +247,8 @@ function medirMano(puntos, W, H) {
   const base = p(MANO.anularBase);
   const nudillo = p(MANO.anularNudillo);
   return {
-    ref: dist(base, nudillo), // largo de la primera falange del anular
+    // Separación entre nudillos vecinos ≈ grosor del dedo (no cambia si el dedo se dobla)
+    ref: (dist(p(MANO.medioBase), base) + dist(base, p(MANO.meniqueBase))) / 2,
     giro: Math.atan2(nudillo.y - base.y, nudillo.x - base.x),
     base,
     nudillo,
@@ -317,19 +319,92 @@ function dibujarAretes(ctx, img, m, prueba, escala, altura) {
   }
 }
 
-function dibujarAnillo(ctx, img, m, prueba, escala, altura) {
-  const ancho = m.ref * prueba.ancho * escala;
-  const alto = ancho * (img.naturalHeight / img.naturalWidth);
-  // El anillo va en la primera falange, un poco por encima de la base del dedo
-  const t = 0.4 + altura;
+// El anillo se dibuja "envuelto" alrededor del dedo: solo se ve la mitad delantera de la banda,
+// las piedras del centro se ven de frente y las de los bordes se ven angostas y más oscuras.
+// Ejes locales: x = a lo ancho del dedo, y = a lo largo del dedo (positivo hacia la punta).
+function dibujarAnillo(ctx, piedra, m, prueba, escala, altura) {
+  const R = (m.ref * prueba.ancho * escala) / 2; // radio del anillo en pantalla
+  const banda = R * (prueba.banda ?? 0.5); // alto de la banda (a lo largo del dedo)
+  const caida = R * 0.16; // perspectiva: el centro de la banda se ve un poco más abajo
+  const t = 0.3 + altura; // posición entre el nudillo y la primera articulación
   const x = m.base.x + (m.nudillo.x - m.base.x) * t;
   const y = m.base.y + (m.nudillo.y - m.base.y) * t;
+  const curva = (th) => ({ x: R * Math.sin(th), y: -caida * Math.cos(th) });
+
   ctx.save();
   ctx.translate(x, y);
-  // Se gira para quedar atravesado al dedo (con el dedo hacia arriba no se gira)
-  ctx.rotate(m.giro + Math.PI / 2);
-  sombra(ctx, ancho);
-  ctx.drawImage(img, -ancho / 2, -alto / 2, ancho, alto);
+  ctx.rotate(m.giro - Math.PI / 2);
+
+  // 1. Banda de metal (mitad delantera)
+  const N = 40;
+  ctx.beginPath();
+  for (let i = 0; i <= N; i++) {
+    const p = curva(-Math.PI / 2 + (Math.PI * i) / N);
+    ctx.lineTo(p.x, p.y + banda / 2);
+  }
+  for (let i = N; i >= 0; i--) {
+    const p = curva(-Math.PI / 2 + (Math.PI * i) / N);
+    ctx.lineTo(p.x, p.y - banda / 2);
+  }
+  ctx.closePath();
+  const metal = ctx.createLinearGradient(-R, 0, R, 0);
+  metal.addColorStop(0, "#5d5f63");
+  metal.addColorStop(0.3, "#d9dbde");
+  metal.addColorStop(0.5, "#ffffff");
+  metal.addColorStop(0.7, "#cfd1d5");
+  metal.addColorStop(1, "#55575b");
+  ctx.fillStyle = metal;
+  ctx.shadowColor = "rgba(0,0,0,0.45)";
+  ctx.shadowBlur = R * 0.25;
+  ctx.shadowOffsetY = R * 0.06;
+  ctx.fill();
+  ctx.shadowColor = "transparent";
+
+  // 2. Piedras, de los bordes hacia el centro (las del centro quedan encima)
+  const d = banda * 0.92; // diámetro de cada piedra
+  const paso = d / R; // separación angular entre piedras
+  const angulos = [];
+  for (let th = 0; th < Math.PI / 2; th += paso) {
+    angulos.push(th);
+    if (th > 0) angulos.push(-th);
+  }
+  angulos.sort((a, b) => Math.abs(b) - Math.abs(a));
+  for (const th of angulos) {
+    const p = curva(th);
+    const ancho = d * Math.cos(th);
+    if (ancho < 1) continue;
+    ctx.drawImage(piedra, p.x - ancho / 2, p.y - d / 2, ancho, d);
+  }
+
+  // 3. Garras de metal entre piedra y piedra, arriba y abajo
+  for (let th = paso / 2; th < Math.PI / 2; th += paso) {
+    for (const lado of [th, -th]) {
+      const p = curva(lado);
+      const r = d * 0.13 * Math.max(0.35, Math.cos(lado));
+      for (const borde of [-1, 1]) {
+        const gy = p.y + borde * d * 0.46;
+        const g = ctx.createRadialGradient(p.x - r * 0.3, gy - r * 0.3, r * 0.1, p.x, gy, r);
+        g.addColorStop(0, "#ffffff");
+        g.addColorStop(0.6, "#c3c6cb");
+        g.addColorStop(1, "#6b6e73");
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.ellipse(p.x, gy, r, r * 1.1, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  // 4. Sombreado del cilindro: oscurece los costados del anillo
+  ctx.globalCompositeOperation = "source-atop";
+  const luz = ctx.createLinearGradient(-R, 0, R, 0);
+  luz.addColorStop(0, "rgba(0,0,0,0.55)");
+  luz.addColorStop(0.25, "rgba(0,0,0,0.1)");
+  luz.addColorStop(0.5, "rgba(0,0,0,0)");
+  luz.addColorStop(0.75, "rgba(0,0,0,0.1)");
+  luz.addColorStop(1, "rgba(0,0,0,0.55)");
+  ctx.fillStyle = luz;
+  ctx.fillRect(-R * 1.1, -caida - banda, R * 2.2, caida + banda * 2);
   ctx.restore();
 }
 
